@@ -1,6 +1,6 @@
 # CyberNotify
 
-Monitors a CyberPass van tracker and sends a Telegram notification when the van enters a target city.
+Monitors a CyberPass van tracker and sends a Telegram notification when its reported city contains the configured target text during the notification window.
 
 ## Setup
 
@@ -25,6 +25,7 @@ Edit `.env` with your values:
 | `CYBERPASS_PASSWORD` | CyberPass login password | *(required)* |
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token from BotFather | *(required)* |
 | `TELEGRAM_CHAT_ID` | Telegram chat ID(s) to notify — comma-separated for multiple recipients | *(required)* |
+| `NOTIFICATION_TEXT` | Optional plain text for the entire alert. Use `{city}`, `{location}`, `{time}` (reported position timestamp) and `{speed}` (value in km/h). | Unset or blank uses the usual alert with city, location, time and speed. |
 | `TRACKER_ID` | Tracker ID of the van to monitor | `45540` |
 | `TARGET_CITY` | City name to trigger notification (diacritics-insensitive) | `Ghaxaq` |
 | `POLL_INTERVAL_SECONDS` | How often to check in seconds | `15` |
@@ -50,16 +51,17 @@ docker compose logs -f
 
 ```bash
 pip install -r requirements.txt
-# either export env vars or source .env manually
+# Export the settings into the process environment before starting
 python cybernotify.py
 ```
 
 ## How it works
 
-1. Authenticates with the CyberPass tracking API
-2. During the configured time window (Mon–Fri 13:30–14:30 by default), polls the LiveData endpoint every 15 seconds
-3. When the van's `Position_CityName` contains the target city, sends a one-time Telegram notification
-4. Sleeps outside the window and resets daily
-5. Re-authenticates automatically if the session expires
+1. During the configured local-time window, the worker authenticates with CyberPass when it needs a session and requests positions.
+2. It checks the first record for the configured tracker. A city substring match triggers a Telegram send attempt to each configured chat. This also applies if the first observed position is already in the city.
+3. When the send function returns, the worker suppresses further alerts for that local date. An HTTP rejection can still activate this cooldown. Restarting the process clears it.
+4. The worker sleeps between polls and outside the window. CyberPass HTTP 401 or 403 clears the session so the next eligible poll can log in again.
 
-The city matching strips Unicode diacritics, so `Ghaxaq` in the config will match `Ħal Għaxaq` from the API.
+City matching ignores case and strips combining marks. For example, `cafe` matches `Café`. A letter with a stroke, such as `ħ`, remains distinct from `h`.
+
+For the polling sequence, deployment and failure handling, see the [architecture reference](docs/ARCHITECTURE.md). The [technical review](docs/TECHNICAL_REVIEW.md) records known limitations and the scope of the offline tests.
