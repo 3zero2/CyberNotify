@@ -1,13 +1,20 @@
 """Tests for position parsing and Telegram notifications."""
 
 from contextlib import suppress
+from datetime import datetime, time
 from unittest.mock import MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
-from cybernotify import fetch_live_data, main, send_telegram
+from cybernotify import active_window_start, fetch_live_data, load_config, main, seconds_until_next_window, send_telegram
 
 
 TZ = ZoneInfo("Europe/Malta")
+TEST_ENV = {
+    "CYBERPASS_USERNAME": "test-user", "CYBERPASS_PASSWORD": "test-password",
+    "TELEGRAM_BOT_TOKEN": "test-token", "TELEGRAM_CHAT_ID": "111",
+    "TRACKER_ID": "123", "TARGET_CITY": "Town",
+}
+MORNING_WINDOW = {"NOTIFY_WINDOW_2_START": "07:00", "NOTIFY_WINDOW_2_END": "08:00"}
 
 
 def _mock_response(json_data):
@@ -146,11 +153,6 @@ def test_send_telegram_partial_failure(mock_post):
 
 
 def test_notification_text_at_delivery():
-    env = {
-        "CYBERPASS_USERNAME": "test-user", "CYBERPASS_PASSWORD": "test-password",
-        "TELEGRAM_BOT_TOKEN": "test-token", "TELEGRAM_CHAT_ID": "111",
-        "TRACKER_ID": "123", "TARGET_CITY": "Town",
-    }
     position = {
         "Tracker_ID": 123, "Position_CityName": "Town", "Position_LocationName": "Stop",
         "Position_DateTime": "13:45", "Position_Speed": 20,
@@ -166,14 +168,75 @@ def test_notification_text_at_delivery():
         ),
     ]:
         with (
-            patch.dict("os.environ", {**env, **settings}, clear=True),
-            patch("cybernotify.in_notify_window", return_value=True),
+            patch.dict("os.environ", {**TEST_ENV, **settings}, clear=True),
+            patch("cybernotify.datetime", wraps=datetime) as clock,
             patch("cybernotify.login", return_value="fake-session"),
             patch("cybernotify.fetch_live_data", return_value=[position]),
             patch("cybernotify.requests.post", return_value=_make_ok_response()) as post,
             patch("cybernotify.time.sleep", side_effect=StopIteration),
         ):
+            clock.now.return_value = datetime(2024, 1, 8, 14, tzinfo=TZ)
             with suppress(StopIteration):
                 main()
             post.assert_called_once()
             assert post.call_args.kwargs["json"]["text"] == expected
+
+
+def test_window_schedule():
+    with patch.dict("os.environ", TEST_ENV, clear=True):
+        assert load_config()["windows"] == [(time(13, 30), time(14, 30))]
+    with patch.dict("os.environ", {**TEST_ENV, **MORNING_WINDOW}, clear=True):
+        cfg = load_config()
+    for hour, minute, second, expected in [
+        (6, 59, 59, None), (7, 0, 0, time(7)), (8, 0, 0, time(7)),
+        (8, 0, 1, None), (13, 30, 0, time(13, 30)), (14, 30, 0, time(13, 30)),
+        (14, 30, 1, None),
+    ]:
+        now = datetime(2024, 1, 8, hour, minute, second, tzinfo=TZ)
+        assert active_window_start(cfg, now) == expected
+    saturday = datetime(2024, 1, 13, 7, tzinfo=TZ)
+    assert active_window_start(cfg, saturday) is None
+    assert seconds_until_next_window(cfg, saturday) == 48 * 3600
+    assert seconds_until_next_window(cfg, datetime(2024, 1, 8, 6, tzinfo=TZ)) == 3600
+    assert seconds_until_next_window(cfg, datetime(2024, 1, 8, 13, tzinfo=TZ)) == 1800
+
+
+def test_invalid_second_window():
+    for settings in [
+        {"NOTIFY_WINDOW_2_START": "07:00"}, {"NOTIFY_WINDOW_2_END": "08:00"},
+        {**MORNING_WINDOW, "NOTIFY_WINDOW_2_END": "25:00"},
+        {**MORNING_WINDOW, "NOTIFY_WINDOW_2_END": "06:00"},
+        {**MORNING_WINDOW, "NOTIFY_WINDOW_2_END": "13:30"},
+    ]:
+        with patch.dict("os.environ", {**TEST_ENV, **settings}, clear=True):
+            try:
+                load_config()
+            except SystemExit as exc:
+                assert "window" in str(exc).lower()
+            else:
+                raise AssertionError(f"Accepted invalid window settings: {settings}")
+
+
+def test_cooldown_per_window_and_local_date():
+    times = [
+        datetime(2024, 1, 8, 7, 30, tzinfo=TZ),
+        datetime(2024, 1, 8, 7, 31, tzinfo=TZ),
+        datetime(2024, 1, 8, 11, tzinfo=TZ),
+        datetime(2024, 1, 8, 14, tzinfo=TZ),
+        datetime(2024, 1, 8, 14, 1, tzinfo=TZ),
+        datetime(2024, 1, 9, 7, 30, tzinfo=TZ),
+    ]
+    position = {"Tracker_ID": 123, "Position_CityName": "Town"}
+    with (
+        patch.dict("os.environ", {**TEST_ENV, **MORNING_WINDOW}, clear=True),
+        patch("cybernotify.datetime", wraps=datetime) as clock,
+        patch("cybernotify.login", return_value="fake-session") as login,
+        patch("cybernotify.fetch_live_data", return_value=[position]) as fetch,
+        patch("cybernotify.requests.post", return_value=_make_error_response()) as post,
+        patch("cybernotify.time.sleep"),
+    ):
+        clock.now.side_effect = [*times, KeyboardInterrupt]
+        with suppress(KeyboardInterrupt):
+            main()
+        login.assert_called_once()
+        assert fetch.call_count == post.call_count == 3
