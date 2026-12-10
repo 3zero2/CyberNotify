@@ -20,28 +20,28 @@ One foreground Python process performs scheduling, authentication, polling, sele
 ```mermaid
 flowchart TD
     A[Load config once] --> B[Read local date and clear old cooldown]
-    B --> C{Inside allowed window?}
+    B --> C{Inside an allowed window?}
     C -->|No| D[Sleep until next start or five minutes]
     D --> B
-    C -->|Yes| E{Cooldown set for today?}
+    C -->|Yes| E{Already notified in this window today?}
     E -->|Yes| S[Sleep poll interval]
     E -->|No| F[Log in if session absent]
     F --> G[Fetch and unwrap LiveData]
     G --> H{First record for tracker contains target city?}
     H -->|No match or no record| S
     H -->|Yes| I[POST message to each Telegram chat in order]
-    I -->|Helper returns normally| J[Set cooldown to local date]
+    I -->|Helper returns normally| J[Mark window notified for local date]
     J --> S
     S --> B
 ```
 
-1. **Start and schedule.** `load_config()` reads the process environment. `main()` initializes `session_id` and `notified_date` to `None`. Each iteration uses the configured timezone to clear a previous day's marker and check `in_notify_window()`. Weekdays are Python weekday numbers (Monday 0 through Sunday 6). Start and end are on the same local date, both at second zero. The end instant is inclusive. The rest of the end minute is outside the window.
-2. **Wait.** Outside the window, `seconds_until_next_window()` examines today through seven days ahead for an allowed start strictly in the future. If none qualifies it returns 60 seconds. The loop sleeps at most 300 seconds before rechecking. Inside the window, a cooldown for today skips all network calls and sleeps one poll interval. Otherwise the worker polls immediately. Normal and recovered-error iterations sleep the configured interval *after* the work finishes.
+1. **Start and schedule.** `load_config()` reads the process environment. `main()` starts with no session and an empty set of notified windows. Each iteration reads the configured local time once, clears the set when the date changes and calls `active_window_start()` to identify the current window. Weekdays are Python weekday numbers (Monday 0 through Sunday 6). Start and end are on the same local date, both at second zero. The end instant is inclusive. The rest of the end minute is outside the window.
+2. **Wait.** Outside the window, `seconds_until_next_window()` examines today through seven days ahead for an allowed start strictly in the future. If none qualifies it returns 60 seconds. The loop sleeps at most 300 seconds before rechecking. Inside a window, a cooldown for that window today skips all network calls and sleeps one poll interval. Otherwise the worker polls immediately. Normal and recovered-error iterations sleep the configured interval *after* the work finishes.
 3. **Authenticate.** `login()` calls the CyberPass HTTPS `GET /APIWeb/Authentication` endpoint with `Username`, `Password` and `RememberMe=true` as query parameters (30-second request timeout). It raises on unsuccessful HTTP status and expects a JSON object with a nonempty `Session_ID`. The process reuses the session across polls and days until an error clears it or the process exits.
 4. **Read positions.** `fetch_live_data()` calls `GET /APIWeb/LiveData/Select` with `Session_ID` and `LastUpdate` (30-second timeout). Every call computes a fresh query timestamp from naive process-local `datetime.now()` minus **3,603 seconds**, formatted as `YYYY-MM-DD HH:MM:SS`. The function receives a timezone argument but does not use it. It raises on unsuccessful HTTP status and parses the JSON. It accepts a top-level list or an object containing a `ListPosition` list, keeps only dictionary records and retains their order. A missing list yields an empty result. An invalid list or unexpected top-level type yields an empty result with a warning. Heartbeats, the returned update marker and other metadata are ignored.
 5. **Select and match.** The loop compares each `Tracker_ID` directly to the configured integer. It stops after the first equal ID even if the city fails the match. `city_matches()` applies Unicode NFKD, removes combining characters of category `Mn`, lowercases both strings and tests whether the target occurs anywhere in `Position_CityName`. Letters such as `ħ` retain their stroke. The worker does not check coordinates, ordering or sample age. A missing city defaults to an empty string. A null or non-string city can raise during normalization.
 6. **Deliver.** By default the HTML message includes the reported city, location label, position timestamp and speed (labelled km/h). Missing location and timestamp fields default to empty strings and missing speed to zero. Setting `NOTIFICATION_TEXT` replaces the entire body with plain text that can include `{city}`, `{location}`, `{time}` and `{speed}`. Each placeholder uses the selected record. The formatter escapes custom text and inserted values for display in Telegram. `send_telegram()` makes one synchronous HTTPS POST to Telegram's Bot API `sendMessage` per configured chat in order (15-second timeout each). The token is in the request path. The JSON body contains `chat_id`, `text` and `parse_mode="HTML"`. The helper checks `resp.ok`, logs the result, and continues after an unsuccessful HTTP response. A raised transport exception interrupts the sequence.
-7. **Record cooldown.** When the helper returns normally, `main()` sets `notified_date` to the date captured at the start of the iteration, including when every POST was rejected. A raised exception skips this assignment. There is no per-recipient acknowledgement, delivery record or durable position history. Each process restart or additional instance begins with empty state.
+7. **Record cooldown.** When the helper returns normally, `main()` records the active window’s start time in the set for the local date captured at the start of the iteration, including when every POST was rejected. Each window can trigger independently. A raised exception skips this assignment. There is no per-recipient acknowledgement, delivery record or durable position history. Each process restart or additional instance begins with empty state.
 
 ## Configuration and runtime
 
@@ -53,6 +53,7 @@ flowchart TD
 | `TRACKER_ID`, `TARGET_CITY` | Integer selector and city substring. Deployment-specific defaults are present in the source and template. Set the intended pair explicitly for a deployment. |
 | `POLL_INTERVAL_SECONDS` | Integer sleep duration, default 15. |
 | `NOTIFY_WINDOW_START`, `NOTIFY_WINDOW_END` | Local 24-hour times, default 13:30 through 14:30. Overnight windows are unsupported. |
+| `NOTIFY_WINDOW_2_START`, `NOTIFY_WINDOW_2_END` | Optional second window on the same weekdays and timezone. Leave both blank or unset to disable it. Startup validates both windows and rejects overlap, including shared endpoints. |
 | `NOTIFY_DAYS` | Comma-separated integers, default Monday through Friday. |
 | `TZ` | IANA timezone for scheduling and cooldown, default `Europe/Malta`. Invalid names log a warning and fall back to that zone. The fallback itself needs installed zone data. |
 | `LOG_LEVEL` | Read at import. Accepts DEBUG, INFO, WARNING, ERROR and CRITICAL case-insensitively. Defaults and unrecognized values resolve to INFO. |

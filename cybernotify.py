@@ -6,6 +6,7 @@ import re
 import time
 import unicodedata
 from datetime import datetime, timedelta
+from datetime import time as clock_time
 from html import escape
 from zoneinfo import ZoneInfo
 
@@ -32,6 +33,30 @@ def _load_timezone(tz_name: str) -> ZoneInfo:
         return ZoneInfo("Europe/Malta")
 
 
+def _load_windows() -> list[tuple[clock_time, clock_time]]:
+    windows = []
+    for prefix, default_start, default_end in (
+        ("NOTIFY_WINDOW", "13:30", "14:30"),
+        ("NOTIFY_WINDOW_2", "", ""),
+    ):
+        start = os.environ.get(f"{prefix}_START", default_start).strip()
+        end = os.environ.get(f"{prefix}_END", default_end).strip()
+        if prefix == "NOTIFY_WINDOW_2" and not (start or end):
+            continue
+        try:
+            start_time = datetime.strptime(start, "%H:%M").time()
+            end_time = datetime.strptime(end, "%H:%M").time()
+        except ValueError:
+            raise SystemExit(f"Set both {prefix}_START and {prefix}_END to local times in HH:MM format.")
+        if end_time < start_time:
+            raise SystemExit(f"{prefix}_END must be on the same day and at or after {prefix}_START.")
+        windows.append((start_time, end_time))
+    windows.sort()
+    if len(windows) == 2 and windows[1][0] <= windows[0][1]:
+        raise SystemExit("Notification windows overlap. Choose separate times for the two windows.")
+    return windows
+
+
 def load_config() -> dict:
     required = ["CYBERPASS_USERNAME", "CYBERPASS_PASSWORD", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"]
     cfg = {
@@ -45,8 +70,7 @@ def load_config() -> dict:
         "tracker_id": int(os.environ.get("TRACKER_ID", "45540")),
         "target_city": os.environ.get("TARGET_CITY", "Ghaxaq"),
         "poll_interval": int(os.environ.get("POLL_INTERVAL_SECONDS", "15")),
-        "window_start": os.environ.get("NOTIFY_WINDOW_START", "13:30"),
-        "window_end": os.environ.get("NOTIFY_WINDOW_END", "14:30"),
+        "windows": _load_windows(),
         "notify_days": [int(d) for d in os.environ.get("NOTIFY_DAYS", "0,1,2,3,4").split(",")],
         "timezone": _load_timezone(os.environ.get("TZ", "Europe/Malta")),
     }
@@ -84,33 +108,23 @@ def format_notification(template: str, fields: dict) -> str:
     )
 
 
-def parse_time(t: str) -> tuple[int, int]:
-    parts = t.split(":")
-    return int(parts[0]), int(parts[1])
+def active_window_start(cfg: dict, now: datetime) -> clock_time | None:
+    if now.weekday() in cfg["notify_days"]:
+        for start, end in cfg["windows"]:
+            if start <= now.time() <= end:
+                return start
+    return None
 
 
-def in_notify_window(cfg: dict) -> bool:
-    now = datetime.now(tz=cfg["timezone"])
-    if now.weekday() not in cfg["notify_days"]:
-        return False
-    start_h, start_m = parse_time(cfg["window_start"])
-    end_h, end_m = parse_time(cfg["window_end"])
-    start = now.replace(hour=start_h, minute=start_m, second=0, microsecond=0)
-    end = now.replace(hour=end_h, minute=end_m, second=0, microsecond=0)
-    return start <= now <= end
-
-
-def seconds_until_next_window(cfg: dict) -> float:
+def seconds_until_next_window(cfg: dict, now: datetime) -> float:
     """Return seconds until the next notify window opens."""
-    now = datetime.now(tz=cfg["timezone"])
-    start_h, start_m = parse_time(cfg["window_start"])
-
     for day_offset in range(8):  # check up to a week ahead
-        candidate = (now + timedelta(days=day_offset)).replace(
-            hour=start_h, minute=start_m, second=0, microsecond=0
-        )
-        if candidate > now and candidate.weekday() in cfg["notify_days"]:
-            return (candidate - now).total_seconds()
+        day = now.date() + timedelta(days=day_offset)
+        if day.weekday() in cfg["notify_days"]:
+            for start, _ in cfg["windows"]:
+                candidate = datetime.combine(day, start, tzinfo=cfg["timezone"])
+                if candidate > now:
+                    return (candidate - now).total_seconds()
     return 60.0  # fallback
 
 
@@ -183,35 +197,35 @@ def send_telegram(cfg: dict, message: str) -> None:
 def main() -> None:
     cfg = load_config()
     session_id: str | None = None
-    notified_date: str | None = None  # tracks which date we already notified for
+    notified_date = None
+    notified_windows: set[clock_time] = set()
 
     log.info(
-        "CyberNotify started — tracking ID %s for '%s' (%s–%s, days %s)",
+        "CyberNotify started — tracking ID %s for '%s' (%s, days %s)",
         cfg["tracker_id"],
         cfg["target_city"],
-        cfg["window_start"],
-        cfg["window_end"],
+        ", ".join(f"{start:%H:%M}–{end:%H:%M}" for start, end in cfg["windows"]),
         cfg["notify_days"],
     )
 
     while True:
         try:
-            # Reset notification flag on new day
-            today = datetime.now(tz=cfg["timezone"]).strftime("%Y-%m-%d")
-            if notified_date and notified_date != today:
-                notified_date = None
+            now = datetime.now(tz=cfg["timezone"])
+            if notified_date != now.date():
+                notified_date = now.date()
+                notified_windows.clear()
 
             # Sleep outside the window
-            if not in_notify_window(cfg):
-                wait = seconds_until_next_window(cfg)
+            window_start = active_window_start(cfg, now)
+            if window_start is None:
+                wait = seconds_until_next_window(cfg, now)
                 # Cap the sleep at 5 minutes so we stay responsive
                 sleep_time = min(wait, 300)
                 log.info("Outside notify window. Sleeping %.0fs (next window in %.0fs).", sleep_time, wait)
                 time.sleep(sleep_time)
                 continue
 
-            # Already notified today — wait for window to pass
-            if notified_date == today:
+            if window_start in notified_windows:
                 time.sleep(cfg["poll_interval"])
                 continue
 
@@ -241,8 +255,8 @@ def main() -> None:
                         {"city": city, "location": location, "time": pos_time, "speed": speed},
                     )
                     send_telegram(cfg, message)
-                    notified_date = today
-                    log.info("Notification sent — cooldown until tomorrow.")
+                    notified_windows.add(window_start)
+                    log.info("Cooldown set for today's %s window.", window_start.strftime("%H:%M"))
                 break  # only check our tracker
 
         except requests.exceptions.HTTPError as e:
