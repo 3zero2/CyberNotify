@@ -1,9 +1,10 @@
-"""Tests for fetch_live_data response parsing and send_telegram."""
+"""Tests for position parsing and Telegram notifications."""
 
+from contextlib import suppress
 from unittest.mock import MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
-from cybernotify import fetch_live_data, send_telegram
+from cybernotify import fetch_live_data, main, send_telegram
 
 
 TZ = ZoneInfo("Europe/Malta")
@@ -142,3 +143,37 @@ def test_send_telegram_partial_failure(mock_post):
     cfg = {"telegram_token": "test-token", "telegram_chat_ids": ["111", "222"]}
     send_telegram(cfg, "hello")
     assert mock_post.call_count == 2
+
+
+def test_notification_text_at_delivery():
+    env = {
+        "CYBERPASS_USERNAME": "test-user", "CYBERPASS_PASSWORD": "test-password",
+        "TELEGRAM_BOT_TOKEN": "test-token", "TELEGRAM_CHAT_ID": "111",
+        "TRACKER_ID": "123", "TARGET_CITY": "Town",
+    }
+    position = {
+        "Tracker_ID": 123, "Position_CityName": "Town", "Position_LocationName": "Stop",
+        "Position_DateTime": "13:45", "Position_Speed": 20,
+    }
+    default = "🚐 <b>Van approaching!</b>\n\n📍 <b>Town</b> — Stop\n🕐 13:45\n💨 20 km/h"
+    for settings, expected in [
+        ({}, default),
+        ({"NOTIFICATION_TEXT": "  "}, default),
+        ({"NOTIFICATION_TEXT": "Van <5 min away & approaching"}, "Van &lt;5 min away &amp; approaching"),
+        (
+            {"NOTIFICATION_TEXT": "{city} — {location}\n{time} at {speed} km/h"},
+            "Town — Stop\n13:45 at 20 km/h",
+        ),
+    ]:
+        with (
+            patch.dict("os.environ", {**env, **settings}, clear=True),
+            patch("cybernotify.in_notify_window", return_value=True),
+            patch("cybernotify.login", return_value="fake-session"),
+            patch("cybernotify.fetch_live_data", return_value=[position]),
+            patch("cybernotify.requests.post", return_value=_make_ok_response()) as post,
+            patch("cybernotify.time.sleep", side_effect=StopIteration),
+        ):
+            with suppress(StopIteration):
+                main()
+            post.assert_called_once()
+            assert post.call_args.kwargs["json"]["text"] == expected

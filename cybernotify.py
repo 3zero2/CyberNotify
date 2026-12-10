@@ -2,9 +2,11 @@
 
 import logging
 import os
+import re
 import time
 import unicodedata
 from datetime import datetime, timedelta
+from html import escape
 from zoneinfo import ZoneInfo
 
 import requests
@@ -36,6 +38,7 @@ def load_config() -> dict:
         "username": os.environ.get("CYBERPASS_USERNAME", ""),
         "password": os.environ.get("CYBERPASS_PASSWORD", ""),
         "telegram_token": os.environ.get("TELEGRAM_BOT_TOKEN", ""),
+        "notification_text": os.environ.get("NOTIFICATION_TEXT", "").strip(),
         "telegram_chat_ids": [
             cid.strip() for cid in os.environ.get("TELEGRAM_CHAT_ID", "").split(",") if cid.strip()
         ],
@@ -64,6 +67,21 @@ def strip_diacritics(text: str) -> str:
 def city_matches(position_city: str, target: str) -> bool:
     """Case-insensitive, diacritics-insensitive substring match."""
     return strip_diacritics(target).lower() in strip_diacritics(position_city).lower()
+
+
+def format_notification(template: str, fields: dict) -> str:
+    """Render supported position fields for Telegram's HTML parse mode."""
+    body = escape(template, quote=False) if template else (
+        "🚐 <b>Van approaching!</b>\n\n"
+        "📍 <b>{city}</b> — {location}\n"
+        "🕐 {time}\n"
+        "💨 {speed} km/h"
+    )
+    return re.sub(
+        r"\{(city|location|time|speed)\}",
+        lambda match: escape(str(fields[match[1]]), quote=False),
+        body,
+    )
 
 
 def parse_time(t: str) -> tuple[int, int]:
@@ -218,11 +236,9 @@ def main() -> None:
                 log.info("Van at: %s — %s (speed: %s km/h, time: %s)", city, location, speed, pos_time)
 
                 if city_matches(city, cfg["target_city"]):
-                    message = (
-                        f"🚐 <b>Van approaching!</b>\n\n"
-                        f"📍 <b>{city}</b> — {location}\n"
-                        f"🕐 {pos_time}\n"
-                        f"💨 {speed} km/h"
+                    message = format_notification(
+                        cfg["notification_text"],
+                        {"city": city, "location": location, "time": pos_time, "speed": speed},
                     )
                     send_telegram(cfg, message)
                     notified_date = today
