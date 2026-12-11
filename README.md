@@ -33,7 +33,7 @@ Edit `.env` with your values:
 | `NOTIFY_WINDOW_END` | End of notification window (24h) | `14:30` |
 | `NOTIFY_WINDOW_2_START`, `NOTIFY_WINDOW_2_END` | Start and end of an optional second window (24h) | Disabled when both are unset or blank |
 | `NOTIFY_DAYS` | Days to monitor (0=Mon … 4=Fri) | `0,1,2,3,4` |
-| `TZ` | Timezone | `Europe/Malta` |
+| `TZ` | IANA timezone for notification windows, weekdays and daily cooldown | `Europe/Malta` |
 | `LOG_LEVEL` | Log verbosity level | `INFO` |
 
 For example, to add a morning window alongside the default afternoon window, set both values in `.env`:
@@ -43,7 +43,7 @@ NOTIFY_WINDOW_2_START=07:00
 NOTIFY_WINDOW_2_END=08:00
 ```
 
-Both windows use `TZ` and `NOTIFY_DAYS`. Each must start and end on the same local day. Their times can be configured in either order and must be separate, including their endpoints.
+Enter both windows in 24-hour local time for `TZ`. With `TZ=Europe/Malta`, a `07:00` start follows the Malta clock year-round, including daylight-saving changes. Both windows use `NOTIFY_DAYS`. Each must start and end on the same local day. Their times can be configured in either order and must be separate, including their endpoints.
 
 ### 3. Run with Docker
 
@@ -67,7 +67,7 @@ python cybernotify.py
 
 ## How it works
 
-1. During an active window, the worker authenticates with CyberPass when it needs a session and requests positions.
+1. During an active window, the worker authenticates with CyberPass when it needs a session and requests positions. Each SELECT request sets `LastUpdate` to the current UTC time minus 60 seconds. Telegram’s `{time}` displays the returned `Position_DateTime` as supplied by CyberPass.
 2. It checks the first record for the configured tracker. A city substring match triggers a Telegram send attempt to each configured chat. This also applies if the first observed position is already in the city.
 3. When the send function returns, the worker suppresses further alerts for that window on that local date. A match in a later window can trigger another alert. An HTTP rejection can still activate the window's cooldown. Restarting the process clears it.
 4. The worker sleeps between polls and outside the window. CyberPass HTTP 401 or 403 clears the session so the next eligible poll can log in again.

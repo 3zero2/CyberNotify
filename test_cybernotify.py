@@ -25,6 +25,19 @@ def _mock_response(json_data):
 
 
 @patch("cybernotify.requests.get")
+def test_last_update_uses_utc_in_winter_and_summer(mock_get):
+    mock_get.return_value = _mock_response([])
+    for local_now, expected in [
+        (datetime(2026, 1, 12, 7, 30, tzinfo=TZ), "2026-01-12 06:29:00"),
+        (datetime(2026, 7, 13, 7, 30, tzinfo=TZ), "2026-07-13 05:29:00"),
+    ]:
+        with patch("cybernotify.datetime") as clock:
+            clock.now.side_effect = lambda tz: local_now.astimezone(tz)
+            fetch_live_data("fake-session")
+        assert mock_get.call_args.kwargs["params"]["LastUpdate"] == expected
+
+
+@patch("cybernotify.requests.get")
 def test_dict_response_extracts_list_position(mock_get):
     """API returns a dict with ListPosition — should extract position items."""
     mock_get.return_value = _mock_response({
@@ -34,7 +47,7 @@ def test_dict_response_extracts_list_position(mock_get):
         ],
         "ListHeartbeat": [{"Tracker_ID": 123, "Heartbeat_State": 2}],
     })
-    result = fetch_live_data("fake-session", TZ)
+    result = fetch_live_data("fake-session")
     assert result == [{"Tracker_ID": 123, "Position_CityName": "Ghaxaq"}]
 
 
@@ -47,7 +60,7 @@ def test_dict_response_empty_list_position(mock_get):
         "ListHeartbeat": [{"Tracker_ID": 123}],
         "NoNewData": True,
     })
-    result = fetch_live_data("fake-session", TZ)
+    result = fetch_live_data("fake-session")
     assert result == []
 
 
@@ -58,7 +71,7 @@ def test_dict_response_missing_list_position(mock_get):
         "LastUpdate": "2026-03-10 14:12:20",
         "ListHeartbeat": [{"Tracker_ID": 123}],
     })
-    result = fetch_live_data("fake-session", TZ)
+    result = fetch_live_data("fake-session")
     assert result == []
 
 
@@ -68,7 +81,7 @@ def test_list_response_still_works(mock_get):
     mock_get.return_value = _mock_response([
         {"Tracker_ID": 456, "Position_CityName": "Valletta"},
     ])
-    result = fetch_live_data("fake-session", TZ)
+    result = fetch_live_data("fake-session")
     assert result == [{"Tracker_ID": 456, "Position_CityName": "Valletta"}]
 
 
@@ -76,7 +89,7 @@ def test_list_response_still_works(mock_get):
 def test_unexpected_type_returns_empty(mock_get):
     """API returns an unexpected type — should return empty list."""
     mock_get.return_value = _mock_response("unexpected string")
-    result = fetch_live_data("fake-session", TZ)
+    result = fetch_live_data("fake-session")
     assert result == []
 
 

@@ -5,7 +5,7 @@ import os
 import re
 import time
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from datetime import time as clock_time
 from html import escape
 from zoneinfo import ZoneInfo
@@ -151,11 +151,11 @@ def login(cfg: dict) -> str:
     return session_id
 
 
-def fetch_live_data(session_id: str, tz: ZoneInfo) -> list[dict]:
+def fetch_live_data(session_id: str) -> list[dict]:
     """Fetch current positions from LiveData endpoint."""
     params = {
         "Session_ID": session_id,
-        "LastUpdate": (datetime.now() - timedelta(seconds=3603)).strftime("%Y-%m-%d %H:%M:%S"),
+        "LastUpdate": (datetime.now(timezone.utc) - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S"),
     }
     log.debug("Calling %s/LiveData/Select with params: %s", BASE_URL, params)
 
@@ -234,7 +234,7 @@ def main() -> None:
                 session_id = login(cfg)
 
             # Poll live data
-            positions = fetch_live_data(session_id, cfg["timezone"])
+            positions = fetch_live_data(session_id)
             log.debug("fetch_live_data returned %d position(s): %s", len(positions), positions)
 
             # Find our tracker
