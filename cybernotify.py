@@ -3,44 +3,55 @@
 import logging
 import os
 import re
+import signal
+import threading
 import time
 import unicodedata
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from datetime import time as clock_time
 from html import escape
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
+from dotenv.parser import parse_stream
 
-_LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
-    level=getattr(logging, _LOG_LEVEL) if _LOG_LEVEL in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"} else logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
+    level=logging.WARNING,
+    format="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 log = logging.getLogger("cybernotify")
+log.setLevel(logging.INFO)
+# HTTP debug output may contain credentials in request URLs.
+logging.getLogger("urllib3").setLevel(logging.ERROR)
 
 BASE_URL = "https://trak.cyberpass.com.mt/APIWeb"
 
 
+def _worker_log() -> logging.Logger:
+    return log.getChild(threading.current_thread().name)
+
+
 # ── config ───────────────────────────────────────────────────────────────────
 
-def _load_timezone(tz_name: str) -> ZoneInfo:
+def _load_timezone(tz_name: str, source: str) -> ZoneInfo:
     try:
         return ZoneInfo(tz_name)
     except Exception:
-        log.warning("Invalid TZ value %r — falling back to 'Europe/Malta'.", tz_name)
+        log.warning("Invalid TZ in %r — falling back to 'Europe/Malta'.", source)
         return ZoneInfo("Europe/Malta")
 
 
-def _load_windows() -> list[tuple[clock_time, clock_time]]:
+def _load_windows(env: Mapping[str, str]) -> list[tuple[clock_time, clock_time]]:
     windows = []
     for prefix, default_start, default_end in (
         ("NOTIFY_WINDOW", "13:30", "14:30"),
         ("NOTIFY_WINDOW_2", "", ""),
     ):
-        start = os.environ.get(f"{prefix}_START", default_start).strip()
-        end = os.environ.get(f"{prefix}_END", default_end).strip()
+        start = env.get(f"{prefix}_START", default_start).strip()
+        end = env.get(f"{prefix}_END", default_end).strip()
         if prefix == "NOTIFY_WINDOW_2" and not (start or end):
             continue
         try:
@@ -57,27 +68,75 @@ def _load_windows() -> list[tuple[clock_time, clock_time]]:
     return windows
 
 
-def load_config() -> dict:
+def load_config(env: Mapping[str, str] | None = None, *, source: str = "environment") -> dict:
+    if env is None:
+        env = os.environ
     required = ["CYBERPASS_USERNAME", "CYBERPASS_PASSWORD", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"]
-    cfg = {
-        "username": os.environ.get("CYBERPASS_USERNAME", ""),
-        "password": os.environ.get("CYBERPASS_PASSWORD", ""),
-        "telegram_token": os.environ.get("TELEGRAM_BOT_TOKEN", ""),
-        "notification_text": os.environ.get("NOTIFICATION_TEXT", "").strip(),
-        "telegram_chat_ids": [
-            cid.strip() for cid in os.environ.get("TELEGRAM_CHAT_ID", "").split(",") if cid.strip()
-        ],
-        "tracker_id": int(os.environ.get("TRACKER_ID", "45540")),
-        "target_city": os.environ.get("TARGET_CITY", "Ghaxaq"),
-        "poll_interval": int(os.environ.get("POLL_INTERVAL_SECONDS", "15")),
-        "windows": _load_windows(),
-        "notify_days": [int(d) for d in os.environ.get("NOTIFY_DAYS", "0,1,2,3,4").split(",")],
-        "timezone": _load_timezone(os.environ.get("TZ", "Europe/Malta")),
-    }
-    missing = [k for k in required if not os.environ.get(k)]
+    missing = [k for k in required if not env.get(k, "").strip()]
     if missing:
         raise SystemExit(f"Missing required env vars: {', '.join(missing)}")
-    return cfg
+    try:
+        tracker_id = int(env.get("TRACKER_ID", "45540"))
+        interval = int(env.get("POLL_INTERVAL_SECONDS", "15"))
+        days = [int(d) for d in env.get("NOTIFY_DAYS", "0,1,2,3,4").split(",")]
+    except ValueError:
+        raise SystemExit("Check integers in TRACKER_ID, POLL_INTERVAL_SECONDS and NOTIFY_DAYS.") from None
+    if not 0 < interval <= threading.TIMEOUT_MAX:
+        raise SystemExit("POLL_INTERVAL_SECONDS must be a positive, supported wait time.")
+    if any(day not in range(7) for day in days):
+        raise SystemExit("NOTIFY_DAYS must contain weekday numbers from 0 to 6.")
+    chats = [cid.strip() for cid in env["TELEGRAM_CHAT_ID"].split(",") if cid.strip()]
+    target_city = env.get("TARGET_CITY", "Ghaxaq")
+    if not chats or not target_city.strip():
+        raise SystemExit("TELEGRAM_CHAT_ID and TARGET_CITY must contain usable values.")
+    level = env.get("LOG_LEVEL", "INFO").upper()
+    return {
+        "username": env["CYBERPASS_USERNAME"],
+        "password": env["CYBERPASS_PASSWORD"],
+        "telegram_token": env["TELEGRAM_BOT_TOKEN"],
+        "notification_text": env.get("NOTIFICATION_TEXT", "").strip(),
+        "telegram_chat_ids": chats,
+        "tracker_id": tracker_id,
+        "target_city": target_city,
+        "poll_interval": interval,
+        "windows": _load_windows(env),
+        "notify_days": days,
+        "timezone": _load_timezone(env.get("TZ", "Europe/Malta"), source),
+        "log_level": level if level in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"} else "INFO",
+    }
+
+
+def _read_profile(path: Path) -> dict[str, str]:
+    # Parse without interpolation or process environment changes. Reject partial files.
+    values = {}
+    with path.open(encoding="utf-8-sig") as stream:
+        for binding in parse_stream(stream):
+            if binding.error or (binding.key is not None and binding.value is None):
+                raise SystemExit(f"Invalid assignment on line {binding.original.line}.")
+            if binding.key is not None:
+                values[binding.key] = binding.value
+    return values
+
+
+def load_accounts(directory: Path) -> dict[str, dict]:
+    try:
+        paths = sorted(directory.iterdir())
+    except OSError:
+        raise SystemExit("Cannot read ACCOUNTS_DIR.") from None
+    accounts = {}
+    for path in paths:
+        if path.name.startswith(".") or path.suffix != ".env":
+            continue
+        try:
+            if path.is_file():
+                accounts[path.stem] = load_config(_read_profile(path), source=path.name)
+        except (OSError, UnicodeError):
+            log.error("Skipping %r. Cannot read UTF-8 profile.", path.name)
+        except SystemExit as exc:
+            log.error("Skipping %r. %s", path.name, exc)
+    if not accounts:
+        raise SystemExit("No valid *.env profiles in ACCOUNTS_DIR.")
+    return accounts
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -132,7 +191,7 @@ def seconds_until_next_window(cfg: dict, now: datetime) -> float:
 
 def login(cfg: dict) -> str:
     """Authenticate and return Session_ID."""
-    log.info("Logging in to CyberPass...")
+    _worker_log().info("Logging in to CyberPass...")
     resp = requests.get(
         f"{BASE_URL}/Authentication",
         params={
@@ -146,8 +205,8 @@ def login(cfg: dict) -> str:
     data = resp.json()
     session_id = data.get("Session_ID")
     if not session_id:
-        raise RuntimeError(f"Login failed — no Session_ID in response: {data}")
-    log.info("Logged in successfully (Session_ID: %s…)", session_id[:8])
+        raise RuntimeError("Login failed — missing session.")
+    _worker_log().info("Logged in successfully.")
     return session_id
 
 
@@ -157,7 +216,6 @@ def fetch_live_data(session_id: str) -> list[dict]:
         "Session_ID": session_id,
         "LastUpdate": (datetime.now(timezone.utc) - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S"),
     }
-    log.debug("Calling %s/LiveData/Select with params: %s", BASE_URL, params)
 
     resp = requests.get(
         f"{BASE_URL}/LiveData/Select",
@@ -169,12 +227,12 @@ def fetch_live_data(session_id: str) -> list[dict]:
     if isinstance(data, dict):
         positions = data.get("ListPosition", [])
         if not isinstance(positions, list):
-            log.warning("Expected list for ListPosition but received %s — returning empty list.", type(positions).__name__)
+            _worker_log().warning("Invalid ListPosition type (%s).", type(positions).__name__)
             return []
         return [item for item in positions if isinstance(item, dict)]
     if isinstance(data, list):
         return [item for item in data if isinstance(item, dict)]
-    log.warning("Unexpected response type from LiveData API: %s — returning empty list.", type(data).__name__)
+    _worker_log().warning("Unexpected LiveData response type (%s).", type(data).__name__)
     return []
 
 
@@ -187,28 +245,23 @@ def send_telegram(cfg: dict, message: str) -> None:
             timeout=15,
         )
         if resp.ok:
-            log.info("Telegram notification sent to %s.", chat_id)
+            _worker_log().info("Telegram notification sent.")
         else:
-            log.error("Telegram send failed for %s: %s %s", chat_id, resp.status_code, resp.text)
+            _worker_log().error("Telegram send failed (HTTP %s).", resp.status_code)
 
 
 # ── main loop ────────────────────────────────────────────────────────────────
 
-def main() -> None:
-    cfg = load_config()
+def run_account(cfg: dict, stop: threading.Event | None = None) -> None:
+    logger = _worker_log()
+    logger.setLevel(cfg["log_level"])
+    sleep = stop.wait if stop is not None else time.sleep
     session_id: str | None = None
     notified_date = None
     notified_windows: set[clock_time] = set()
 
-    log.info(
-        "CyberNotify started — tracking ID %s for '%s' (%s, days %s)",
-        cfg["tracker_id"],
-        cfg["target_city"],
-        ", ".join(f"{start:%H:%M}–{end:%H:%M}" for start, end in cfg["windows"]),
-        cfg["notify_days"],
-    )
-
-    while True:
+    logger.info("CyberNotify started.")
+    while stop is None or not stop.is_set():
         try:
             now = datetime.now(tz=cfg["timezone"])
             if notified_date != now.date():
@@ -221,12 +274,12 @@ def main() -> None:
                 wait = seconds_until_next_window(cfg, now)
                 # Cap the sleep at 5 minutes so we stay responsive
                 sleep_time = min(wait, 300)
-                log.info("Outside notify window. Sleeping %.0fs (next window in %.0fs).", sleep_time, wait)
-                time.sleep(sleep_time)
+                logger.info("Outside notify window. Sleeping %.0fs (next window in %.0fs).", sleep_time, wait)
+                sleep(sleep_time)
                 continue
 
             if window_start in notified_windows:
-                time.sleep(cfg["poll_interval"])
+                sleep(cfg["poll_interval"])
                 continue
 
             # Ensure we have a session
@@ -235,7 +288,7 @@ def main() -> None:
 
             # Poll live data
             positions = fetch_live_data(session_id)
-            log.debug("fetch_live_data returned %d position(s): %s", len(positions), positions)
+            logger.debug("Received %d position(s).", len(positions))
 
             # Find our tracker
             for pos in positions:
@@ -247,8 +300,6 @@ def main() -> None:
                 pos_time = pos.get("Position_DateTime", "")
                 speed = pos.get("Position_Speed", 0)
 
-                log.info("Van at: %s — %s (speed: %s km/h, time: %s)", city, location, speed, pos_time)
-
                 if city_matches(city, cfg["target_city"]):
                     message = format_notification(
                         cfg["notification_text"],
@@ -256,22 +307,60 @@ def main() -> None:
                     )
                     send_telegram(cfg, message)
                     notified_windows.add(window_start)
-                    log.info("Cooldown set for today's %s window.", window_start.strftime("%H:%M"))
+                    logger.info("Cooldown set for the current window.")
                 break  # only check our tracker
 
         except requests.exceptions.HTTPError as e:
             if e.response is not None and e.response.status_code in (401, 403):
-                log.warning("Session expired — re-authenticating.")
+                logger.warning("Session expired — re-authenticating.")
                 session_id = None
             else:
-                log.error("HTTP error: %s", e)
+                status = e.response.status_code if e.response is not None else "unknown"
+                logger.error("CyberPass HTTP error (%s).", status)
         except requests.exceptions.RequestException as e:
-            log.error("Network error: %s", e)
+            logger.error("Network error (%s).", type(e).__name__)
             session_id = None  # force re-login on next iteration
-        except Exception:
-            log.exception("Unexpected error")
+        except Exception as e:
+            logger.error("Unexpected error (%s).", type(e).__name__)
 
-        time.sleep(cfg["poll_interval"])
+        sleep(cfg["poll_interval"])
+
+
+def run_accounts(accounts: dict[str, dict], stop: threading.Event) -> None:
+    """Run one independent polling loop per profile until shutdown."""
+    workers = []
+    try:
+        for name, cfg in accounts.items():
+            if stop.is_set():
+                break
+            label = name if name.isprintable() else repr(name)
+            worker = threading.Thread(target=run_account, name=label, args=(cfg, stop))
+            worker.start()
+            workers.append(worker)
+        for worker in workers:
+            worker.join()
+    except BaseException:
+        # Wake sleeping threads on Ctrl-C or a failure to start another thread.
+        stop.set()
+        for worker in workers:
+            worker.join()
+        raise
+
+
+def main() -> None:
+    directory = os.environ.get("ACCOUNTS_DIR")
+    if directory is None:
+        run_account(load_config())
+        return
+    if not directory.strip():
+        raise SystemExit("ACCOUNTS_DIR must name a directory.")
+    accounts = load_accounts(Path(directory))
+    stop = threading.Event()
+    previous = signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    try:
+        run_accounts(accounts, stop)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":
