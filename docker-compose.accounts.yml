@@ -1,0 +1,8 @@
+services:
+  cybernotify:
+    build: .
+    environment:
+      ACCOUNTS_DIR: /app/accounts
+    volumes:
+      - ./accounts:/app/accounts:ro
+    restart: unless-stopped

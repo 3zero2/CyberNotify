@@ -1,11 +1,20 @@
-"""Tests for position parsing and Telegram notifications."""
+"""Offline tests for CyberNotify workers and Telegram notifications."""
 
+import os
+import threading
+from collections import Counter
 from contextlib import suppress
 from datetime import datetime, time
 from unittest.mock import MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
-from cybernotify import active_window_start, fetch_live_data, load_config, main, seconds_until_next_window, send_telegram
+import pytest
+import requests
+
+from cybernotify import (
+    active_window_start, fetch_live_data, load_accounts, load_config, main,
+    run_accounts, seconds_until_next_window, send_telegram,
+)
 
 
 TZ = ZoneInfo("Europe/Malta")
@@ -253,3 +262,168 @@ def test_cooldown_per_window_and_local_date():
             main()
         login.assert_called_once()
         assert fetch.call_count == post.call_count == 3
+
+
+def _write_profile(path, **overrides):
+    settings = {**TEST_ENV, **overrides}
+    path.write_text("\n".join(f"{key}={value}" for key, value in settings.items()), encoding="utf-8")
+
+
+def test_profiles_are_self_contained(tmp_path):
+    _write_profile(
+        tmp_path / "alpha.env", TZ="UTC", NOTIFY_DAYS="1,3", **MORNING_WINDOW,
+        TELEGRAM_CHAT_ID="first, second  # two recipients", LOG_LEVEL="debug",
+        NOTIFICATION_TEXT='"Literal ${TARGET_CITY} #1: {city}"',
+    )
+    _write_profile(tmp_path / "beta.env")
+    _write_profile(tmp_path / ".hidden.env")
+    _write_profile(tmp_path / "backup.env.old")
+    (tmp_path / "nested.env").mkdir()
+    env = {"ACCOUNTS_DIR": str(tmp_path), "TZ": "UTC", "TARGET_CITY": "Elsewhere"}
+    with patch.dict(os.environ, env, clear=True), patch("cybernotify.run_accounts") as start:
+        before = os.environ.copy()
+        main()
+        assert os.environ == before
+    start.assert_called_once()
+    accounts, _ = start.call_args.args
+    assert set(accounts) == {"alpha", "beta"}
+    alpha = accounts["alpha"]
+    assert alpha["timezone"] == ZoneInfo("UTC")
+    assert alpha["notify_days"] == [1, 3]
+    assert alpha["windows"] == [(time(7), time(8)), (time(13, 30), time(14, 30))]
+    assert alpha["telegram_chat_ids"] == ["first", "second"]
+    assert alpha["notification_text"] == "Literal ${TARGET_CITY} #1: {city}"
+    assert alpha["log_level"] == "DEBUG"
+    assert accounts["beta"] == load_config(TEST_ENV)
+
+
+def test_invalid_profiles_are_skipped_without_environment_fallback(tmp_path, caplog):
+    with (
+        patch.dict(os.environ, {**TEST_ENV, "ACCOUNTS_DIR": str(tmp_path)}, clear=True),
+        patch("cybernotify.run_accounts") as start,
+        patch("cybernotify.run_account") as single,
+    ):
+        with pytest.raises(SystemExit, match="No valid"):
+            main()
+        (tmp_path / "missing.env").write_text("TRACKER_ID=123")
+        _write_profile(tmp_path / "bad.env", TRACKER_ID="private-invalid-value")
+        _write_profile(tmp_path / "partial.env", NOTIFICATION_TEXT='"unclosed')
+        _write_profile(tmp_path / "interval.env", POLL_INTERVAL_SECONDS="0")
+        _write_profile(tmp_path / "window.env", NOTIFY_WINDOW_2_END="09:00")
+        with pytest.raises(SystemExit, match="No valid"):
+            main()
+        start.assert_not_called()
+        single.assert_not_called()
+        _write_profile(tmp_path / "valid.env")
+        assert list(load_accounts(tmp_path)) == ["valid"]
+    assert "private-invalid-value" not in caplog.text
+    assert "missing.env" in caplog.text and "CYBERPASS_USERNAME" in caplog.text
+    with pytest.raises(SystemExit, match="Cannot read"):
+        load_accounts(tmp_path / "absent")
+
+
+def test_concurrent_accounts_isolate_sessions_cooldowns_and_delivery(tmp_path, caplog):
+    names = ("alpha", "beta", "gamma")
+    for index, name in enumerate(names):
+        _write_profile(
+            tmp_path / f"{name}.env", CYBERPASS_USERNAME=f"user-{name}",
+            TELEGRAM_BOT_TOKEN=f"token-{name}", TELEGRAM_CHAT_ID=f"recipient-{name}",
+            TRACKER_ID=str(100 + index), TARGET_CITY=f"Town-{name}",
+            POLL_INTERVAL_SECONDS=str(10 + index), NOTIFICATION_TEXT=f"{name} {{city}}",
+            LOG_LEVEL="DEBUG",
+        )
+    accounts = load_accounts(tmp_path)
+    stop = threading.Event()
+    waits = {name: [] for name in names}
+    logins = {name: [] for name in names}
+    sessions = {name: [] for name in names}
+    # All three threads must finish each iteration before any worker polls again.
+    def finish_round():
+        if len(waits["alpha"]) == 3:
+            stop.set()
+
+    barrier = threading.Barrier(len(names), action=finish_round, timeout=5)
+
+    def wait(seconds):
+        name = threading.current_thread().name
+        waits[name].append(seconds)
+        barrier.wait()
+
+    def get(url, params, timeout):
+        name = threading.current_thread().name
+        if url.endswith("/Authentication"):
+            logins[name].append(params["Username"])
+            return _mock_response({"Session_ID": f"synthetic-{name}-{len(logins[name])}"})
+        sessions[name].append(params["Session_ID"])
+        if len(sessions[name]) == 1:
+            if name == "alpha":
+                raise requests.HTTPError("private-url", response=_make_error_response(401))
+            if name == "beta":
+                return _mock_response([])
+        return _mock_response([
+            {"Tracker_ID": 100 + i, "Position_CityName": f"Town-{n}"}
+            for i, n in enumerate(names)
+        ])
+
+    with (
+        patch.object(stop, "wait", side_effect=wait),
+        patch("cybernotify.datetime", wraps=datetime) as clock,
+        patch("cybernotify.requests.get", side_effect=get),
+        patch("cybernotify.requests.post", return_value=_make_error_response(text="private-body")) as post,
+    ):
+        clock.now.return_value = datetime(2024, 1, 8, 14, tzinfo=TZ)
+        run_accounts(accounts, stop)
+
+    assert waits == {name: [10 + i] * 3 for i, name in enumerate(names)}
+    assert logins == {"alpha": ["user-alpha"] * 2, "beta": ["user-beta"], "gamma": ["user-gamma"]}
+    assert sessions == {
+        "alpha": ["synthetic-alpha-1", "synthetic-alpha-2"],
+        "beta": ["synthetic-beta-1"] * 2,
+        "gamma": ["synthetic-gamma-1"],
+    }
+    assert Counter(
+        (c.args[0], c.kwargs["json"]["chat_id"], c.kwargs["json"]["text"])
+        for c in post.call_args_list
+    ) == Counter(
+        (f"https://api.telegram.org/bottoken-{n}/sendMessage", f"recipient-{n}", f"{n} Town-{n}")
+        for n in names
+    )
+    assert {record.threadName for record in caplog.records} == set(names)
+    for sensitive in ("user-", "token-", "recipient-", "synthetic-", "Town-", "private-"):
+        assert sensitive not in caplog.text
+
+
+def test_workers_follow_their_own_local_time_and_wake_on_stop():
+    accounts = {
+        "idle": load_config({**TEST_ENV, "TZ": "UTC"}),
+        "active": load_config({**TEST_ENV, "TZ": "Europe/Malta"}),
+    }
+    now = datetime(2024, 1, 8, 14, tzinfo=TZ)
+    stop = threading.Event()
+    waiting = threading.Event()
+    delays = {}
+    real_wait = stop.wait
+
+    def wait(seconds):
+        name = threading.current_thread().name
+        delays[name] = seconds
+        if name == "idle":
+            waiting.set()
+            if not real_wait(timeout=5):
+                stop.set()
+                delays["timeout"] = True
+        else:
+            waiting.wait(timeout=5)
+            stop.set()
+
+    with (
+        patch.object(stop, "wait", side_effect=wait),
+        patch("cybernotify.datetime", wraps=datetime) as clock,
+        patch("cybernotify.requests.get", side_effect=requests.Timeout("mock timeout")) as get,
+        patch("cybernotify.requests.post") as post,
+    ):
+        clock.now.side_effect = lambda tz: now.astimezone(tz)
+        run_accounts(accounts, stop)
+    assert delays == {"idle": 300, "active": 15}
+    get.assert_called_once()
+    post.assert_not_called()
